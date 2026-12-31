@@ -48,7 +48,13 @@ ca.pl notify                                        # from cron
 
 **Renewal** signs the new certificate first. The old one keeps working until you revoke it. The key stays the same unless you give `-K`.
 
+**Verifying** (`ca.pl cert verify nas`) checks the chain, the purpose, the dates and revocation at both levels, and exits non-zero if anything is wrong, including a missing or expired revocation list.
+
 **Older certificates** can still be examined by serial number, as `cert list` shows it: `cert show 7C`, `cert verify 7C`, `cert fingerprint 7C`.
+
+A revoked certificate can be renewed only with a new key (`-K`), since it may have been revoked because its key was stolen.
+
+**Signing a request from elsewhere.** Put it in the subordinate CA's `certs` directory as `web.csr`, then `ca.pl cert sign web`. Its key must be RSA of at least 2048 bits, or ECDSA with `prime256v1`, `secp384r1` or `secp521r1`.
 
 **Exports** go to the subordinate CA's `export` directory. Most contain an unencrypted key, so remove them once they are installed.
 
@@ -112,4 +118,5 @@ Then use `doas -u _ca /usr/local/sbin/ca.pl`. Run as root, `ca.pl` becomes `_ca`
 - A CA's key can be kept offline. Put it back in the CA's `private` directory when you need it; the script says so if it is missing.
 - Subordinate CAs cannot create further CAs (`pathlen:0`).
 - Requests are not trusted: names and extensions come from the command line and the config, and only the subject and key come from the request. `cert sign` shows the subject and names before signing.
+- `crl-dist` and `ca publish` send copies of plain files that belong to the CA's owner, and refuse links. So when you publish as yourself, whoever controls the CA's user cannot make you send one of your own files.
 - Pledge and unveil confine the script, not the programs it runs, since `exec` clears both.

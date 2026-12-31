@@ -71,6 +71,19 @@
 # Modified 2026-12-31 by Claude Opus 5.6 at the direction of Jim Lippard to
 #    refuse options that a command would ignore: -k without -K in cert renew
 #    and cert move, and -k, -K, -n and -m in cert sign. Version 2.3a.
+# Modified 2026-12-31 by Claude Opus 5.6 at the direction of Jim Lippard after
+#    an outside review: cert verify fails if either revocation list is missing
+#    or the subordinate CA is revoked; a revoked subordinate CA cannot issue
+#    certificates; renewal takes the Common Name and email address from the
+#    certificate rather than the database, which writes some characters
+#    differently, and reports a changed subject; PKCS#12 files made with
+#    LibreSSL can be read by OpenSSL 3; every value is quoted in the generated
+#    OpenSSL config. After a second review: requests with weak or unusual keys
+#    are refused; a revoked certificate is renewed only with a new key; a
+#    certificate that was issued but could not be installed is reported, with
+#    how to revoke it; files are published from private copies, so that the
+#    CAs' user cannot have the user running this publish some other file; a
+#    second Ctrl-C no longer interrupts the cleanup. Version 2.4.
 
 ### Required packages.
 
@@ -90,7 +103,7 @@ use if $^O eq "openbsd", "OpenBSD::Unveil";
 
 ### Constants.
 
-my $VERSION = 'ca 2.3a';
+my $VERSION = 'ca 2.4';
 
 my $DEFAULT_CONFIG = '/var/db/CA/ca.conf';
 my $CA_CONFIG_NAME = 'ca.conf';     # Each CA's own config, in its directory.
@@ -113,7 +126,7 @@ my %CA_COMMANDS = (
     'create-subca [CN]', 'Create a new subordinate CA (-s), signed by the root CA (-r).',
     'list [type]', 'List the root CA\'s certificates (subordinate CAs).',
     'publish', 'Publish the CA certificates and chain to the web.',
-    'revoke-subca <name>', 'Revoke a subordinate CA\'s certificate.',
+    'revoke-subca <name|serial>', 'Revoke a subordinate CA\'s certificate.',
     'show', 'List the CAs, what signed them, and when they expire.',
     'use <root> <sub>', 'At the prompt, select other CAs (either name alone will do).'
     );
@@ -215,6 +228,7 @@ my (%opts, %main, $CA_ROOT, $OPENSSL, $rootca, $subca, $is_openssl3);
 my $ca_uid;    # The user: who owns the CAs, if ca.conf names one.
 my @args;      # Words of the current command not yet used.
 my $work_dir;  # Private temporary directory, removed by END.
+my $publish_dir; # The same, in /tmp, for whoever publishes.
 my $lock_fh;
 
 ### Main program.
@@ -225,8 +239,10 @@ umask (077);
 delete @ENV{qw( OPENSSL_CONF SSLEAY_CONF OPENSSL_MODULES OPENSSL_ENGINES )};
 
 # So that END runs. (Ctrl-C at an openssl prompt ends openssl, and is
-# reported by &run.)
-$SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { die "Caught SIG$_[0], aborting.\n" };
+# reported by &run.) Once we are cleaning up, do nothing: there may be a
+# decrypted key in the work directory.
+my $finishing;
+$SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { die "Caught SIG$_[0], aborting.\n" if (!$finishing); };
 
 getopts ('c:r:s:n:m:k:d:yKhV', \%opts) || die $USAGE;
 if ($opts{'V'}) {
@@ -245,35 +261,45 @@ $subca = $opts{'s'} // $main{'default-subca'};
 &restrict_process;
 $is_openssl3 = (&capture ($OPENSSL, 'version') =~ /\AOpenSSL [3-9]/);
 
-if (@ARGV) {
-    @args = @ARGV;
-    &execute_command;
-    exit;
-}
+# Clean up here and not only in END, where Perl calls no signal handlers and a
+# second Ctrl-C would kill us part way.
+my $succeeded = eval { @ARGV ? &run_command_line : &run_prompt; 1 };
+my $error = $@;
+$finishing = 1;
+&cleanup;
+print STDERR $error if (!$succeeded);
+exit ($succeeded ? 0 : 1);
 
-while (1) {
-    print "\nCA " . ($rootca // '(none)') . "/" . ($subca // '(none)') . "> ";
-    my $line = <STDIN>;
-    last if (!defined ($line));
-    chomp ($line);
-    @args = shellwords ($line);
-    if (!@args) {
-	print "Unbalanced quotes.\n" if ($line =~ /\S/);
-	next;
-    }
-    last if ($args[0] eq 'quit' || $args[0] eq 'q' || $args[0] eq 'exit');
-    eval { &execute_command; };
-    print STDERR $@ if ($@);
-    &cleanup;
-}
-print "\n";
-exit;
-
-# Removes the work directory whatever happened, without losing the exit
-# status.
 END {
     local $?;
+    $SIG{INT} = $SIG{TERM} = $SIG{HUP} = 'IGNORE';
     &cleanup;
+}
+
+### Subroutines: the main program.
+
+sub run_command_line {
+    @args = @ARGV;
+    &execute_command;
+}
+
+sub run_prompt {
+    while (1) {
+	print "\nCA " . ($rootca // '(none)') . "/" . ($subca // '(none)') . "> ";
+	my $line = <STDIN>;
+	last if (!defined ($line));
+	chomp ($line);
+	@args = shellwords ($line);
+	if (!@args) {
+	    print "Unbalanced quotes.\n" if ($line =~ /\S/);
+	    next;
+	}
+	last if ($args[0] eq 'quit' || $args[0] eq 'q' || $args[0] eq 'exit');
+	eval { &execute_command; };
+	print STDERR $@ if ($@);
+	&cleanup;
+    }
+    print "\n";
 }
 
 ### Subroutines: setup.
@@ -360,7 +386,7 @@ sub restrict_process {
     chdir ($CA_ROOT) || die "Cannot chdir to $CA_ROOT: $!\n";
     return if ($^O ne 'openbsd');
 
-    my %unveils = ($CA_ROOT, 'rwc', '/dev/null', 'rwc', $OPENSSL, 'rx', $main{'scp'}, 'rx', $main{'sendmail'}, 'rx');
+    my %unveils = ($CA_ROOT, 'rwc', '/tmp', 'rwc', '/dev/null', 'rwc', $OPENSSL, 'rx', $main{'scp'}, 'rx', $main{'sendmail'}, 'rx');
     foreach my $path (keys (%unveils)) {
 	OpenBSD::Unveil::unveil ($path, $unveils{$path}) || die "Cannot unveil $path: $!\n";
     }
@@ -429,6 +455,10 @@ sub cleanup {
     if (defined ($work_dir)) {
 	&remove_tree ($work_dir) if (-d $work_dir);
 	undef $work_dir;
+    }
+    if (defined ($publish_dir)) {
+	&remove_tree ($publish_dir) if (-d $publish_dir);
+	undef $publish_dir;
     }
     if ($lock_fh) {
 	close ($lock_fh);
@@ -744,10 +774,10 @@ sub openssl_config {
 	push (@lines, "$$pair[0] = " . &quote ($subject->{$$pair[1]})) if (defined ($subject->{$$pair[1]}));
     }
     push (@lines, "CN = " . &quote ($arg{'cn'} // 'unused'));
-    push (@lines, "emailAddress = $arg{'email'}") if (defined ($arg{'email'}));
+    push (@lines, "emailAddress = " . &quote ($arg{'email'})) if (defined ($arg{'email'}));
 
     my @authority = ("authorityKeyIdentifier = " . (($arg{'issuer_has_id'} // 1) ? 'keyid:always' : 'issuer:always'));
-    my @crl = defined ($arg{'crl_url'}) ? ("crlDistributionPoints = URI:$arg{'crl_url'}") : ();
+    my @crl = defined ($arg{'crl_url'}) ? ("crlDistributionPoints = URI:" . &quote ($arg{'crl_url'})) : ();
     my @names = $arg{'names'} ? ("subjectAltName = \@names") : ();
 
     push (@lines, "[ rootca_ext ]", "basicConstraints = critical,CA:TRUE",
@@ -766,7 +796,7 @@ sub openssl_config {
 	push (@lines, "[ req_ext ]", @names, "[ names ]");
 	foreach my $name (@{$arg{'names'}}) {
 	    my ($type, $value) = split (/:/, $name, 2);
-	    push (@lines, "$type." . ++$count{$type} . " = $value");
+	    push (@lines, "$type." . ++$count{$type} . " = " . &quote ($value));
 	}
     }
 
@@ -778,6 +808,47 @@ sub openssl_config {
 sub has_key_id {
     my ($crt) = @_;
     return (&capture ($OPENSSL, 'x509', '-in', $crt, '-noout', '-text') =~ /X509v3 Subject Key Identifier/ ? 1 : 0);
+}
+
+# Whether a subordinate CA has been revoked, according to its root's database.
+sub is_revoked {
+    my ($ca) = @_;
+    my $root = &load_ca ($ca->{'parent'}, 'root');
+    my $serial = &serial_of ($ca->{'crt'});
+
+    return (scalar (grep { $_->{'status'} eq 'revoked' && &normal_serial ($_->{'serial'}) eq $serial } &read_db ($root)));
+}
+
+# What must be true before a CA issues a certificate. Whatever would make the
+# certificate fail to verify is better found before it is in the database.
+sub need_issuer {
+    my ($ca) = @_;
+    my $root = &load_ca ($ca->{'parent'}, 'root');
+
+    &run_quiet (&verify_command ($root->{'crt'}), $ca->{'crt'});
+    die "$ca->{'name'} has been revoked, so it cannot issue certificates.\n" if (&is_revoked ($ca));
+    &need_key ($ca);
+}
+
+# Dies unless a request has a key of a kind this script would make, or a
+# stronger one. Returns whether it is an ECDSA key.
+sub check_request_key {
+    my ($csr) = @_;
+    my $text = &capture ($OPENSSL, 'req', '-in', $csr, '-noout', '-text');
+    my ($algorithm) = ($text =~ /Public Key Algorithm: (\S+)/);
+    my ($bits) = ($text =~ /Public-Key: \((\d+) bit/);
+    my ($exponent) = ($text =~ /Exponent: (\d+)/);
+    my ($curve) = ($text =~ /ASN1 OID: (\S+)/);
+
+    $algorithm //= 'unknown';
+    if ($algorithm eq 'rsaEncryption') {
+	die "$csr has a weak RSA key (" . ($bits // 'unknown') . " bits, exponent " . ($exponent // 'unknown') . "); 2048 bits and 65537 are the least accepted.\n"
+	    if (!$bits || $bits < 2048 || !$exponent || $exponent < 65537);
+	return (0);
+    }
+    die "$csr has a key of type $algorithm" . (defined ($curve) ? " ($curve)" : '') . "; only RSA, and ECDSA with prime256v1, secp384r1 or secp521r1, are accepted.\n"
+	if ($algorithm ne 'id-ecPublicKey' || ($curve // '') !~ /\A(?:prime256v1|secp384r1|secp521r1)\z/);
+    return (1);
 }
 
 # Creates a key. openssl prompts for the passphrase, so it never passes
@@ -816,6 +887,17 @@ sub ca_sign {
     &fix_modes ($ca);
     die "openssl did not write a certificate.\n" if (!-s $new);
     return ($new);
+}
+
+# Runs what follows ca_sign. If that fails, the certificate exists all the
+# same, in the database and as certs/<serial>.pem, so says which it is.
+sub finish_issue {
+    my ($ca, $new, $undo, $steps) = @_;
+
+    return if (eval { $steps->(); 1 });
+    my $error = $@;
+    my $serial = eval { &db_entry ($ca, $new)->{'serial'} } // 'unknown';
+    die $error . "The certificate was issued but not installed. It is $ca->{'dir'}/certs/$serial.pem, and is valid until revoked:\n    $undo $serial\n";
 }
 
 # openssl rewrites the database under our umask; it holds nothing secret, and
@@ -864,15 +946,30 @@ sub generate_crl {
     print "Wrote " . basename ($ca->{'crl-pem'}) . " and " . basename ($ca->{'crl-der'}) . ", good until $expires.\n";
 }
 
+# Takes [CA, file] pairs. Whoever publishes may be able to read files that the
+# CAs' owner cannot, so a link in a CA's directory must not decide what is
+# sent. Copies each file after checking the one it has open, and sends the
+# copies.
 sub publish {
-    my (@files) = @_;
+    my (@copies);
 
     die "Set publish-dest in the config first.\n" if (!$main{'publish-dest'});
-    foreach (@files) {
-	die "$_ does not exist.\n" if (!-e $_);
+    $publish_dir = tempdir ('ca.XXXXXXXXXX', DIR => '/tmp');
+    foreach (@_) {
+	my ($ca, $file) = @$_;
+	my $owner = (lstat ($ca->{'dir'}))[4];
+	my ($fh, $content);
+
+	sysopen ($fh, $file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) || die "Cannot open $file: $!\n";
+	my @stat = stat ($fh);
+	die "$file is not a plain file owned by the owner of $ca->{'dir'}; not publishing it.\n" if (!-f _ || $stat[4] != $owner);
+	{ local $/; $content = <$fh> // ''; }
+	close ($fh);
+	push (@copies, "$publish_dir/" . basename ($file));
+	&write_file ($copies[-1], 0644, $content);
     }
-    &run ($main{'scp'}, '-P', $main{'publish-port'}, @files, "$main{'publish-dest'}/");
-    print "Published " . join (', ', map { basename ($_) } @files) . " to $main{'publish-dest'}.\n";
+    &run ($main{'scp'}, '-P', $main{'publish-port'}, @copies, "$main{'publish-dest'}/");
+    print "Published " . join (', ', map { basename ($_) } @copies) . " to $main{'publish-dest'}.\n";
 }
 
 # Creates the directory for a new CA, complete, under a temporary name.
@@ -1042,7 +1139,7 @@ sub execute_command {
 	foreach (@cas) {
 	    die "The revocation list of $_->{'name'} has expired; generate it first.\n" if (-e $_->{'crl-pem'} && &expiry ('crl', $_->{'crl-pem'}) <= time ());
 	}
-	&publish (map { ($_->{'crl-pem'}, $_->{'crl-der'}) } @cas);
+	&publish (map { ([$_, $_->{'crl-pem'}], [$_, $_->{'crl-der'}]) } @cas);
     }
     elsif ($command eq 'notify') {
 	&no_more_args;
@@ -1097,7 +1194,7 @@ sub execute_ca_command {
     elsif ($subcommand eq 'publish') {
 	&no_more_args;
 	my ($root, $sub) = (&load_ca ($rootca, 'root'), &load_ca ($subca, 'sub'));
-	&publish ($root->{'crt'}, $sub->{'crt'}, $sub->{'chain'});
+	&publish ([$root, $root->{'crt'}], [$sub, $sub->{'crt'}], [$sub, $sub->{'chain'}]);
     }
     elsif ($subcommand eq 'revoke-subca') {
 	&revoke_subca;
@@ -1108,7 +1205,8 @@ sub execute_ca_command {
     elsif ($subcommand eq 'show') {
 	&no_more_args;
 	foreach my $ca (&all_cas) {
-	    printf "%-20s %-12s expires %s%s\n", $ca->{'name'}, ($ca->{'type'} eq 'root' ? 'root' : "by $ca->{'parent'}"),
+	    printf "%-20s %-12s %s %s%s\n", $ca->{'name'}, ($ca->{'type'} eq 'root' ? 'root' : "by $ca->{'parent'}"),
+		($ca->{'type'} eq 'sub' && &is_revoked ($ca) ? 'REVOKED, expires' : 'expires'),
 		&date (&expiry ('x509', $ca->{'crt'})), (-e $ca->{'crl-pem'} ? ', CRL ' . &date (&expiry ('crl', $ca->{'crl-pem'})) : ', no CRL');
 	}
     }
@@ -1189,11 +1287,13 @@ sub create_subca {
     print "Creating the request.\n";
     &run ($OPENSSL, 'req', '-new', '-config', &openssl_config ('ca', $tree, 'cn', $cn), '-key', $tree->{'key'}, '-out', $csr);
     my $new = &ca_sign ($root, $csr, 'subca_ext', $days, 'crl_url', $root->{'crl-url'}, 'issuer_has_id', &has_key_id ($root->{'crt'}));
-    &run_quiet (&verify_command ($root->{'crt'}), $new);
-    &install_new ($new, $tree->{'crt'}, 0644);
-    chmod (0644, $csr);
-    &write_file ($tree->{'chain'}, 0644, &pem ($tree->{'crt'}), &pem ($root->{'crt'}));
-    &finish_ca ($tree, 'sub', $rootca);
+    &finish_issue ($root, $new, "ca.pl -r $rootca ca revoke-subca", sub {
+	&run_quiet (&verify_command ($root->{'crt'}), $new);
+	chmod (0644, $csr);
+	&write_file ($tree->{'chain'}, 0644, &pem ($new), &pem ($root->{'crt'}));
+	&write_file ($tree->{'crt'}, 0644, &read_file ($new));
+	&finish_ca ($tree, 'sub', $rootca);
+    });
 }
 
 # Shows a command's output only if it fails.
@@ -1278,10 +1378,20 @@ sub is_issued_by {
 sub revoke_subca {
     my $name = &get_arg ('subordinate CA');
     &no_more_args;
-    my $ca = &load_ca ($name, 'sub');
-    my $root = &load_ca ($ca->{'parent'}, 'root');
-    my $entry = &db_entry ($root, $ca->{'crt'});
+    my ($root, $entry);
 
+    # By serial number, for one that was signed but never installed.
+    if ($name =~ /\A[0-9A-F]+\z/i && !-e "$CA_ROOT/$name") {
+	$root = &load_ca ($rootca, 'root');
+	($entry) = grep { &normal_serial ($_->{'serial'}) eq &normal_serial ($name) } &read_db ($root);
+	die "$rootca has issued no certificate with serial number $name.\n" if (!$entry);
+	print "Serial number $entry->{'serial'}: $entry->{'subject'}\n";
+    }
+    else {
+	my $ca = &load_ca ($name, 'sub');
+	$root = &load_ca ($ca->{'parent'}, 'root');
+	$entry = &db_entry ($root, $ca->{'crt'});
+    }
     die "$name is already revoked.\n" if ($entry->{'status'} eq 'revoked');
     &confirm ("Revoke $name? Every certificate it issued stops being valid, and this cannot be undone.");
     &lock_cas;
@@ -1362,7 +1472,7 @@ sub cert_create {
 	my $path = &cert_path ($ca, $file, $_);
 	die "$path already exists. Nothing was changed. Use sign, renew, or another file name.\n" if (-e $path);
     }
-    &need_key ($ca);
+    &need_issuer ($ca);
     my @names = &get_names ($file =~ /\./ ? $file : undef);
     &lock_cas;
     &install_pending (&create_request ($ca, $file, \@names, 1));
@@ -1394,6 +1504,7 @@ sub create_request {
     $cn = $opts{'n'} // $cn // $first;
     die "\"$cn\" is too long for a Common Name; give one with -n.\n" if (length ($cn) > 64);
     $email = $opts{'m'} // $email // ($$names[0] =~ /\Aemail:(.*)/ ? $1 : $ca->{'contact'});
+    undef $email if (defined ($email) && $email eq ''); # The old certificate had none.
 
     &create_key ($opts{'k'} // $ca->{'cert-key'}, $work_key) if ($new_key);
     print "Creating the request.\n";
@@ -1410,7 +1521,7 @@ sub issue {
     my ($csr, $crt) = (&cert_path ($ca, $file, 'csr'), &cert_path ($ca, $file, 'crt'));
     $csr = $pending[-1][0] if (@pending);
     my $is_email = ($$names[0] =~ /\Aemail:/);
-    my $is_ec = (&capture ($OPENSSL, 'req', '-in', $csr, '-noout', '-text') =~ /Public Key Algorithm: id-ecPublicKey/);
+    my $is_ec = &check_request_key ($csr);
     my $days = &limit_days ($opts{'d'} // $ca->{'cert-days'}, $ca);
 
     print "Apple devices refuse server certificates longer than $MAX_APPLE_DAYS days.\n" if (!$is_email && $days > $MAX_APPLE_DAYS);
@@ -1424,12 +1535,14 @@ sub issue {
     if (!defined ($new)) {
 	die "$@$file was not signed" . (-e $crt ? "; its present certificate is unchanged" : ". Its key and request are kept; to try again: ca.pl -s $ca->{'name'} cert sign $file") . ".\n";
     }
-    my $root = &load_ca ($ca->{'parent'}, 'root');
-    &run_quiet (&verify_command ($root->{'crt'}), '-untrusted', $ca->{'crt'}, '-purpose', $is_email ? 'smimesign' : 'sslserver', $new);
-    my $expires = &date (&expiry ('x509', $new));
-    &install_pending (@pending);
-    &install_replacing ($new, $crt, 0644);
-    print "Wrote $crt, good until $expires.\n";
+    &finish_issue ($ca, $new, "ca.pl -s $ca->{'name'} cert revoke-old $file", sub {
+	my $root = &load_ca ($ca->{'parent'}, 'root');
+	&run_quiet (&verify_command ($root->{'crt'}), '-untrusted', $ca->{'crt'}, '-purpose', $is_email ? 'smimesign' : 'sslserver', $new);
+	my $expires = &date (&expiry ('x509', $new));
+	&install_pending (@pending);
+	&install_replacing ($new, $crt, 0644);
+	print "Wrote $crt, good until $expires.\n";
+    });
 }
 
 # -k is for a new key, which renew and move make only with -K.
@@ -1437,18 +1550,25 @@ sub check_key_options {
     die "-k needs -K here: the certificate keeps its present key unless you ask for a new one.\n" if (defined ($opts{'k'}) && !$opts{'K'});
 }
 
-# The common name and email address of a certificate's subject, from the
-# database.
-sub subject_of {
-    my ($ca, $crt) = @_;
-    my $subject = &db_entry ($ca, $crt)->{'subject'};
-    my ($cn) = ($subject =~ m{/CN=(.*?)(?=/[A-Za-z.\d]+=|\z)});
-    my ($email) = ($subject =~ m{/emailAddress=([^/]+)});
+# A certificate may have been revoked because its key was stolen.
+sub check_not_revoked {
+    my ($file, $entry) = @_;
+    die "$file has been revoked, so it can be renewed only with a new key; use -K.\n" if ($entry->{'status'} eq 'revoked' && !$opts{'K'});
+}
 
-    # openssl writes other than plain ASCII as \xNN.
-    $cn =~ s/\\x([0-9A-F]{2})/chr (hex ($1))/ge if (defined ($cn));
-    undef $email if (defined ($email) && $email !~ $EMAIL);
-    return ($cn, $email);
+# The common name and email address in a certificate's subject, the latter
+# empty if it has none. Not from the database, where each openssl escapes
+# characters in its own way and a / is ambiguous.
+sub subject_of {
+    my ($crt) = @_;
+    my $subject = &capture ($OPENSSL, 'x509', '-in', $crt, '-noout', '-subject', '-nameopt', 'multiline,utf8,-esc_msb');
+    my @cn = ($subject =~ /^\s*commonName\s+= (.*)$/mg);
+    my @email = ($subject =~ /^\s*emailAddress\s+= (.*)$/mg);
+
+    s/\\\\/\\/g foreach (@cn);
+    die "$crt does not have exactly one usable Common Name; give one with -n.\n" if (!defined ($opts{'n'}) && (@cn != 1 || $cn[0] !~ $TEXT));
+    die "$crt has an email address in its subject that this script does not handle; give one with -m.\n" if (!defined ($opts{'m'}) && (@email > 1 || (@email && $email[0] !~ $EMAIL)));
+    return ($cn[0], $email[0] // '');
 }
 
 sub cert_sign {
@@ -1459,7 +1579,7 @@ sub cert_sign {
     die "cert sign cannot use -" . join (' or -', @unused) . ": the key and subject come from the request.\n" if (@unused);
     die "There is no request $csr.\n" if (!-e $csr);
     die "$file already has a certificate. To replace it, use renew.\n" if (-e &cert_path ($ca, $file, 'crt'));
-    &need_key ($ca);
+    &need_issuer ($ca);
     print &capture ($OPENSSL, 'req', '-in', $csr, '-noout', '-subject');
     my @names = &get_names (undef, &names_in ('req', $csr));
     &lock_cas;
@@ -1471,12 +1591,15 @@ sub cert_renew {
     my $crt = &need_cert ($ca, $file);
 
     &check_key_options;
-    &need_key ($ca);
+    &need_issuer ($ca);
     my $old = &db_entry ($ca, $crt);
+    &check_not_revoked ($file, $old);
     my @names = &get_names (undef, &names_in ('x509', $crt));
     &need_archive ($ca, $old);
     &lock_cas;
-    &issue ($ca, $file, \@names, &renew_request ($ca, $file, $ca, $crt, \@names));
+    &issue ($ca, $file, \@names, &renew_request ($ca, $file, $crt, \@names));
+    my $new = &db_entry ($ca, $crt);
+    print "Note that the subject has changed.\n    Old: $old->{'subject'}\n    New: $new->{'subject'}\n" if ($new->{'subject'} ne $old->{'subject'});
     if ($old->{'status'} eq 'valid') {
 	print "The old certificate, serial number $old->{'serial'}, still works. Once the new one is installed everywhere:\n",
 	    "    ca.pl -s $ca->{'name'} cert revoke-old $file $old->{'serial'}\n";
@@ -1486,10 +1609,10 @@ sub cert_renew {
 # A new request is needed for a new key or a changed subject. Otherwise the
 # old one is signed again, which needs no passphrase for the certificate's key.
 sub renew_request {
-    my ($ca, $file, $old_ca, $old_crt, $names) = @_;
+    my ($ca, $file, $old_crt, $names) = @_;
 
     return () if (-e &cert_path ($ca, $file, 'csr') && !$opts{'K'} && !defined ($opts{'n'}) && !defined ($opts{'m'}));
-    my ($cn, $email) = &subject_of ($old_ca, $old_crt);
+    my ($cn, $email) = &subject_of ($old_crt);
     my $new_key = $opts{'K'} || !-e &cert_path ($ca, $file, 'key');
     die "There is no key or request for $file here. Renew it from a new request, or use -K to make a new key.\n" if ($new_key && !$opts{'K'});
     return (&create_request ($ca, $file, $names, $new_key, $cn, $email));
@@ -1511,11 +1634,12 @@ sub cert_move {
 
     &check_key_options;
     die "$file is already in $ca->{'name'}.\n" if ($from->{'name'} eq $ca->{'name'});
+    &check_not_revoked ($file, &db_entry ($from, $old_crt));
     foreach ('key', 'csr', 'crt') {
 	my $path = &cert_path ($ca, $file, $_);
 	die "$path already exists. Nothing was changed.\n" if (-e $path);
     }
-    &need_key ($ca);
+    &need_issuer ($ca);
     my @names = &get_names ($file =~ /\./ ? $file : undef, &names_in ('x509', $old_crt));
     &lock_cas;
     # With a new key (-K), only the subject comes from the old certificate.
@@ -1527,7 +1651,7 @@ sub cert_move {
 	    &install_new (&work_dir . "/copy", &cert_path ($ca, $file, $$_[0]), $$_[1]);
 	}
     }
-    &install_pending (&renew_request ($ca, $file, $from, $old_crt, \@names));
+    &install_pending (&renew_request ($ca, $file, $old_crt, \@names));
     &issue ($ca, $file, \@names);
     print "The certificate from $from->{'name'} still works. Once the new one is installed everywhere:\n",
 	"    ca.pl -s $from->{'name'} cert revoke $file superseded\n";
@@ -1550,11 +1674,13 @@ sub cert_revoke {
 
 sub cert_revoke_old {
     my ($ca, $file) = @_;
-    my $crt = &need_cert ($ca, $file);
     my $serial = @args ? &normal_serial (shift (@args)) : undef;
+    my $crt = &cert_path ($ca, $file, 'crt');
 
     &no_more_args;
-    my $current = &db_entry ($ca, $crt);
+    # Given a serial number, there need not be a current certificate: that one
+    # may have been issued and never installed.
+    my $current = (defined ($serial) && !-e $crt) ? {'serial', '', 'subject', '', 'status', 'valid'} : &db_entry ($ca, &need_cert ($ca, $file));
     my @old = grep { $_->{'status'} eq 'valid' && $_->{'serial'} ne $current->{'serial'} &&
 			 (defined ($serial) ? &normal_serial ($_->{'serial'}) eq $serial : $_->{'subject'} eq $current->{'subject'}) } &read_db ($ca);
     if (!@old) {
@@ -1562,7 +1688,7 @@ sub cert_revoke_old {
 	print "There are no older valid certificates for $current->{'subject'}.\n";
 	return;
     }
-    die "The current certificate of $file is $current->{'status'}; not revoking the others.\n" if ($current->{'status'} ne 'valid');
+    die "The current certificate of $file is $current->{'status'}; not revoking the others.\n" if ($current->{'status'} ne 'valid' && !defined ($serial));
     foreach (@old) {
 	print "Older certificate, serial number $_->{'serial'}, good until " . &date ($_->{'expires'}) . ":\n    $_->{'subject'}\n";
     }
@@ -1602,22 +1728,20 @@ sub cert_verify {
     my $crt = &find_cert ($ca, $file);
     my $purpose = @args ? shift (@args) : ((&names_in ('x509', $crt))[0] // '') =~ /\Aemail:/ ? 'smimesign' : 'sslserver';
     my $root = &load_ca ($ca->{'parent'}, 'root');
-    my @crl_options;
 
     &no_more_args;
     die "Invalid purpose \"$purpose\".\n" if ($purpose !~ /\A[a-z]+\z/);
-    if (-e $root->{'crl-pem'} && -e $ca->{'crl-pem'}) {
-	my $crls = &work_dir . "/crls.pem";
-	&write_file ($crls, 0600, &read_file ($root->{'crl-pem'}), &read_file ($ca->{'crl-pem'}));
-	@crl_options = ('-crl_check_all', '-CRLfile', $crls);
-    }
-    else {
-	print "Not checking revocation: generate both revocation lists first.\n";
-    }
-    # The CRL is only as new as the last crl command, so ask the database too.
+    # The CRLs are only as new as the last crl command, so ask the databases
+    # too.
     my $entry = &db_entry ($ca, $crt);
     die "$file is $entry->{'status'}.\n" if ($entry->{'status'} ne 'valid');
-    &run (&verify_command ($root->{'crt'}), '-untrusted', $ca->{'crt'}, '-purpose', $purpose, @crl_options, $crt);
+    die "$ca->{'name'}, which issued $file, has been revoked.\n" if (&is_revoked ($ca));
+    foreach ($root, $ca) {
+	die "Cannot check revocation: $_->{'name'} has no revocation list. Run: ca.pl " . ($_->{'type'} eq 'root' ? "-r $_->{'name'} crl-root" : "-s $_->{'name'} crl") . "\n" if (!-e $_->{'crl-pem'});
+    }
+    my $crls = &work_dir . "/crls.pem";
+    &write_file ($crls, 0600, &read_file ($root->{'crl-pem'}), &read_file ($ca->{'crl-pem'}));
+    &run (&verify_command ($root->{'crt'}), '-untrusted', $ca->{'crt'}, '-purpose', $purpose, '-crl_check_all', '-CRLfile', $crls, $crt);
 }
 
 sub cert_export {
@@ -1644,7 +1768,9 @@ sub cert_export {
     }
     elsif ($format eq 'p12') {
 	$out{'p12'} = &work_dir . "/out.p12";
-	&run ($OPENSSL, 'pkcs12', '-export', '-in', $crt, '-inkey', $key, '-certfile', $ca->{'chain'}, '-name', $file, '-out', $out{'p12'});
+	# By default, LibreSSL encrypts the certificates with RC2, which OpenSSL 3
+	# does not read.
+	&run ($OPENSSL, 'pkcs12', '-export', ($is_openssl3 ? () : ('-certpbe', 'PBE-SHA1-3DES')), '-in', $crt, '-inkey', $key, '-certfile', $ca->{'chain'}, '-name', $file, '-out', $out{'p12'});
     }
     else {
 	my ($cert, $sub, $top) = (&pem ($crt), &pem ($ca->{'crt'}), &pem ($root->{'crt'}));
@@ -1705,6 +1831,7 @@ sub send_notifications {
 	foreach my $entry (&read_db ($ca)) {
 	    next if ($entry->{'status'} eq 'revoked' || $entry->{'replaced'} || abs ($entry->{'expires'} - $now) > $window);
 	    my ($email) = ($entry->{'subject'} =~ m{/emailAddress=([^/]+)});
+	    $email =~ s/\\//g if (defined ($email)); # OpenSSL 3 escapes some characters.
 	    $email = $main{'contact'} if (!defined ($email) || $email !~ $EMAIL);
 	    push (@due, [$email, "The certificate with serial number $entry->{'serial'} from $ca->{'name'}", $entry->{'expires'}, $entry->{'subject'}]);
 	}
