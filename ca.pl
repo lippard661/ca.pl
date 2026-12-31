@@ -83,7 +83,9 @@
 #    certificate that was issued but could not be installed is reported, with
 #    how to revoke it; files are published from private copies, so that the
 #    CAs' user cannot have the user running this publish some other file; a
-#    second Ctrl-C no longer interrupts the cleanup. Version 2.4.
+#    second Ctrl-C no longer interrupts the cleanup. New export format,
+#    chain: the certificate and the subordinate CA's, without the key.
+#    Version 2.4.
 
 ### Required packages.
 
@@ -148,6 +150,7 @@ my %CERT_COMMANDS = (
     );
 
 my %EXPORT_FORMATS = (
+    'chain', 'Proxmox and others: certificate, subordinate CA (no key)',
     'courier', 'Courier: one file, certificate then decrypted key',
     'der', 'the certificate in DER format (no key)',
     'ipmi', 'IPMI: .cert (certificate, subordinate CA, root) and .pem (decrypted key)',
@@ -1759,12 +1762,17 @@ sub cert_export {
     }
     &no_more_args;
     die "Invalid format \"$format\", expected " . join (', ', sort (keys (%EXPORT_FORMATS))) . ".\n" if (!$EXPORT_FORMATS{$format});
-    die "There is no key $key.\n" if ($format ne 'der' && !-e $key);
+    my $has_key = ($format ne 'chain' && $format ne 'der');
+    die "There is no key $key.\n" if ($has_key && !-e $key);
     my $root = &load_ca ($ca->{'parent'}, 'root');
 
     if ($format eq 'der') {
 	$out{'der'} = &work_dir . "/out.der";
 	&run ($OPENSSL, 'x509', '-in', $crt, '-outform', 'DER', '-out', $out{'der'});
+    }
+    elsif ($format eq 'chain') {
+	$out{'pem'} = &work_dir . "/out.pem";
+	&write_file ($out{'pem'}, 0600, &pem ($crt), &pem ($ca->{'crt'}));
     }
     elsif ($format eq 'p12') {
 	$out{'p12'} = &work_dir . "/out.p12";
@@ -1794,7 +1802,7 @@ sub cert_export {
 	&install_replacing ($out{$suffix}, "$dir/$file-$format.$suffix", 0600);
 	print "Wrote $dir/$file-$format.$suffix\n";
     }
-    print "These hold an unencrypted private key. Remove them once they are installed.\n" if ($format ne 'der' && $format ne 'p12');
+    print "These hold an unencrypted private key. Remove them once they are installed.\n" if ($has_key && $format ne 'p12');
 }
 
 # Returns the decrypted key, after checking that it belongs to the

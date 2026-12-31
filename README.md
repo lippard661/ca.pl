@@ -56,7 +56,9 @@ A revoked certificate can be renewed only with a new key (`-K`), since it may ha
 
 **Signing a request from elsewhere.** Put it in the subordinate CA's `certs` directory as `web.csr`, then `ca.pl cert sign web`. Its key must be RSA of at least 2048 bits, or ECDSA with `prime256v1`, `secp384r1` or `secp521r1`.
 
-**Exports** go to the subordinate CA's `export` directory. Most contain an unencrypted key, so remove them once they are installed.
+**Exports** go to the subordinate CA's `export` directory. Most contain an unencrypted key, so remove them once they are installed. `chain` and `der` do not. An export is not updated by a renewal; run it again.
+
+**Trusting two CAs at once.** While moving from one root to another, anything that takes a file of trusted CAs can be given both: `cat 2023subca-chain.pem 2027subCA-chain.pem > both.pem`.
 
 **Revocation lists** are written in both forms: `<CA>.crl` (DER, for `crl-url`) and `<CA>-crl.pem`. They last `crl-days`. `notify` warns when one has a week left.
 
