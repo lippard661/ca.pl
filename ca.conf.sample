@@ -1,0 +1,59 @@
+# Sample ca.conf for ca.pl. Install it as /var/db/CA/ca.conf (or use ca.pl -c),
+# owned by root and not writable by group or others. Each CA is a directory
+# beside this file.
+#
+# Lines are "field: value". A line starting with # is a comment, but a # later
+# in a line is part of the value. Fields commented out here show their
+# defaults, or are optional.
+
+# CAs used when -r and -s are not given.
+default-rootca: 2027rootCA
+default-subca: 2027subCA
+
+# Subject fields for everything issued.
+country: US
+state: Your State
+locality: Your City
+organization: Your Organization
+#organizational-unit: IT
+
+# Email address in the subject of host certificates, unless -m is given. It
+# gets that certificate's expiration notices. Notices about the CAs and their
+# revocation lists come here too.
+contact: hostmaster@example.org
+notify-from: ca@example.org
+#notify-days: 14
+
+# Where clients can fetch revocation lists; %c is the CA's name. It is written
+# into every certificate, so it should not change. Leave it out if you do not
+# publish them.
+crl-url: http://www.example.org/certs/%c.crl
+#crl-days: 45
+
+# Key types: rsa:2048, rsa:3072, rsa:4096, ec:prime256v1, ec:secp384r1.
+#rootca-key: rsa:4096
+#subca-key: rsa:4096
+#cert-key: rsa:2048
+#digest: sha384
+
+# Lifetimes. Apple devices refuse server certificates longer than 825 days.
+#rootca-days: 7300
+#subca-days: 3650
+#cert-days: 365
+
+# Where "ca publish" and "crl-dist" copy files, with scp.
+publish-dest: user@www.example.org:/var/www/htdocs/certs
+#publish-port: 22
+
+# The user that owns the CAs, if you do not run ca.pl as root. Run as root,
+# ca.pl becomes this user. See "Running without root" in the README.
+#user: _ca
+
+# Programs.
+#openssl: /usr/bin/openssl
+#scp: /usr/bin/scp
+#sendmail: /usr/sbin/sendmail
+
+# These may also be set in a CA's own ca.conf, for that CA only: country,
+# state, locality, organization, organizational-unit, contact, crl-url,
+# crl-days, cert-key, cert-days and digest.
