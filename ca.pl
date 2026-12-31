@@ -68,6 +68,9 @@
 #    root, become that user; run as anyone else, refuse to change anything.
 #    Refuse a main ca.conf that someone other than root or the user running
 #    this could replace, since it names programs to run. Version 2.3.
+# Modified 2026-12-31 by Claude Opus 5.6 at the direction of Jim Lippard to
+#    refuse options that a command would ignore: -k without -K in cert renew
+#    and cert move, and -k, -K, -n and -m in cert sign. Version 2.3a.
 
 ### Required packages.
 
@@ -87,7 +90,7 @@ use if $^O eq "openbsd", "OpenBSD::Unveil";
 
 ### Constants.
 
-my $VERSION = 'ca 2.3';
+my $VERSION = 'ca 2.3a';
 
 my $DEFAULT_CONFIG = '/var/db/CA/ca.conf';
 my $CA_CONFIG_NAME = 'ca.conf';     # Each CA's own config, in its directory.
@@ -1429,6 +1432,11 @@ sub issue {
     print "Wrote $crt, good until $expires.\n";
 }
 
+# -k is for a new key, which renew and move make only with -K.
+sub check_key_options {
+    die "-k needs -K here: the certificate keeps its present key unless you ask for a new one.\n" if (defined ($opts{'k'}) && !$opts{'K'});
+}
+
 # The common name and email address of a certificate's subject, from the
 # database.
 sub subject_of {
@@ -1447,6 +1455,8 @@ sub cert_sign {
     my ($ca, $file) = @_;
     my $csr = &cert_path ($ca, $file, 'csr');
 
+    my @unused = grep { defined ($opts{$_}) } ('k', 'K', 'n', 'm');
+    die "cert sign cannot use -" . join (' or -', @unused) . ": the key and subject come from the request.\n" if (@unused);
     die "There is no request $csr.\n" if (!-e $csr);
     die "$file already has a certificate. To replace it, use renew.\n" if (-e &cert_path ($ca, $file, 'crt'));
     &need_key ($ca);
@@ -1460,6 +1470,7 @@ sub cert_renew {
     my ($ca, $file) = @_;
     my $crt = &need_cert ($ca, $file);
 
+    &check_key_options;
     &need_key ($ca);
     my $old = &db_entry ($ca, $crt);
     my @names = &get_names (undef, &names_in ('x509', $crt));
@@ -1498,6 +1509,7 @@ sub cert_move {
     my $from = &load_ca (&get_arg ('old CA'), 'sub');
     my $old_crt = &need_cert ($from, $file);
 
+    &check_key_options;
     die "$file is already in $ca->{'name'}.\n" if ($from->{'name'} eq $ca->{'name'});
     foreach ('key', 'csr', 'crt') {
 	my $path = &cert_path ($ca, $file, $_);

@@ -14,7 +14,7 @@ A command-line tool for running a small private certificate authority with a roo
 - `openssl`: LibreSSL or OpenSSL 3.
 - `scp` for publishing and `sendmail` for notices.
 
-It has been tested on Linux with LibreSSL 4.4.0 and OpenSSL 3.0.13. Pledge and unveil are used on OpenBSD only.
+It has been tested on OpenBSD and Linux with LibreSSL 4.4.0 and OpenSSL 3.0.13. Pledge and unveil are used on OpenBSD only.
 
 ## Setup
 
@@ -53,6 +53,19 @@ ca.pl notify                                        # from cron
 **Exports** go to the subordinate CA's `export` directory. Most contain an unencrypted key, so remove them once they are installed.
 
 **Revocation lists** are written in both forms: `<CA>.crl` (DER, for `crl-url`) and `<CA>-crl.pem`. They last `crl-days`. `notify` warns when one has a week left.
+
+## Key types
+
+RSA (`rsa:2048`, `rsa:3072`, `rsa:4096`) and ECDSA (`ec:prime256v1`, `ec:secp384r1`) work for root CAs, subordinate CAs and certificates, in any combination. Set `rootca-key`, `subca-key` and `cert-key` in `ca.conf`, or use `-k` for one command:
+
+```sh
+ca.pl -k ec:prime256v1 cert create web web.example.org
+ca.pl -K -k ec:prime256v1 cert renew nas     # change an existing certificate's key type
+```
+
+The defaults are RSA, 4096 bits for CAs and 2048 for certificates, because some appliances accept nothing else. A certificate can have an RSA key when its CA uses ECDSA, but whatever checks it must then support ECDSA.
+
+Post-quantum and hybrid certificates are not supported yet. They depend on support in `openssl`. Hybrid key exchange in TLS 1.3 does not involve certificates and works with the ones made here.
 
 ## Moving to a new CA
 
