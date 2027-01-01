@@ -86,6 +86,9 @@
 #    second Ctrl-C no longer interrupts the cleanup. New export format,
 #    chain: the certificate and the subordinate CA's, without the key.
 #    Version 2.4.
+# Modified 2027-01-01 by Claude Opus 5.6 at the direction of Jim Lippard
+#    cert export, run by a user who cannot read the CA's keys, says so, rather
+#    than that there is no key. Version 2.4a.
 
 ### Required packages.
 
@@ -105,7 +108,7 @@ use if $^O eq "openbsd", "OpenBSD::Unveil";
 
 ### Constants.
 
-my $VERSION = 'ca 2.4';
+my $VERSION = 'ca 2.4a';
 
 my $DEFAULT_CONFIG = '/var/db/CA/ca.conf';
 my $CA_CONFIG_NAME = 'ca.conf';     # Each CA's own config, in its directory.
@@ -1763,6 +1766,9 @@ sub cert_export {
     &no_more_args;
     die "Invalid format \"$format\", expected " . join (', ', sort (keys (%EXPORT_FORMATS))) . ".\n" if (!$EXPORT_FORMATS{$format});
     my $has_key = ($format ne 'chain' && $format ne 'der');
+    &need_ca_user;
+    # Without this, a user who cannot look in there is told the key is missing.
+    die "Only the owner of " . dirname ($key) . " can export from $ca->{'name'}.\n" if (!-x dirname ($key));
     die "There is no key $key.\n" if ($has_key && !-e $key);
     my $root = &load_ca ($ca->{'parent'}, 'root');
 
